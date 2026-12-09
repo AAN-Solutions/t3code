@@ -70,6 +70,40 @@ describe("classify", () => {
     expect(item?.reasons[0]).toContain("pregunta");
   });
 
+  it("drops a stopped item the owner already resumed: it waits on the factory", () => {
+    const question = { body: "Opciones:\nA) Mantener\nB) Borrar", at: "2026-12-09T10:00:00Z" };
+    expect(
+      classify(pr({ labels: ["needs-a-human", "agent:implement"], stop: question }), factory, null),
+    ).toBeNull();
+    expect(
+      classify(pr({ labels: ["agent:blocked", "agent:in-progress"] }), factory, null),
+    ).toBeNull();
+  });
+
+  it("keeps an answered question that nobody resumed, and says Reanudar is missing", () => {
+    const item = classify(
+      pr({
+        labels: ["needs-a-human"],
+        stop: { body: "¿Seguimos con Stripe o con Azul?", at: "2026-12-09T10:00:00Z" },
+        ownerReplyAt: "2026-12-09T10:05:00Z",
+      }),
+      factory,
+      null,
+    );
+    expect(item?.group).toBe("responder");
+    expect(item?.reasons[0]).toContain("falta Reanudar");
+    const unanswered = classify(
+      pr({
+        labels: ["needs-a-human"],
+        stop: { body: "¿Seguimos con Stripe o con Azul?", at: "2026-12-09T10:00:00Z" },
+        ownerReplyAt: "2026-12-09T09:00:00Z",
+      }),
+      factory,
+      null,
+    );
+    expect(unanswered?.reasons[0]).not.toContain("falta Reanudar");
+  });
+
   it("asks for the migration OK as an Approve", () => {
     const item = classify(
       pr({

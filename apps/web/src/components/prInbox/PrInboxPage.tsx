@@ -229,6 +229,30 @@ function useInboxData() {
 /** Clicks survive a remount; the next refresh shows GitHub's state. */
 const actionStatusByUrl = new Map<string, ActionStatus>();
 
+/** One gh read after a run of clicks, not one per click: each click pushes the read back. */
+let actionRefreshTimer: number | undefined;
+const ACTION_REFRESH_DELAY_MS = 8000;
+
+function scheduleActionRefresh(refresh: () => void) {
+  window.clearTimeout(actionRefreshTimer);
+  // GitHub takes a moment to show the new state everywhere.
+  actionRefreshTimer = window.setTimeout(refresh, ACTION_REFRESH_DELAY_MS);
+}
+
+const ALL_REPOS = "__all__";
+
+/** The tab, repo and PR on screen: a return from a thread or a refresh keeps them. */
+const viewMemory: {
+  group: InboxGroup | null;
+  repo: string;
+  selectedUrl: string | null;
+  shownUrl: string | null;
+} = { group: null, repo: ALL_REPOS, selectedUrl: null, shownUrl: null };
+
+function rememberView(patch: Partial<typeof viewMemory>) {
+  Object.assign(viewMemory, patch);
+}
+
 interface DoneEntry {
   readonly url: string;
   readonly repo: string;
@@ -327,14 +351,13 @@ function useActions(onChanged: () => void) {
   /** One action on many PRs, one after another; refreshes once at the end. */
   const runMany = async (prs: readonly InboxPr[], action: InboxAction) => {
     for (const pr of prs) await run(pr, action);
-    window.setTimeout(onChanged, 4000);
+    scheduleActionRefresh(onChanged);
   };
 
   return {
     run: async (pr: InboxPr, action: InboxAction, reason?: string) => {
       const ok = await run(pr, action, reason);
-      // GitHub takes a moment to show the new state everywhere.
-      if (ok) window.setTimeout(onChanged, 4000);
+      if (ok) scheduleActionRefresh(onChanged);
       return ok;
     },
     runMany,
@@ -439,8 +462,6 @@ function PrRow({
   );
 }
 
-const ALL_REPOS = "__all__";
-
 interface WaitingThread {
   readonly ref: ScopedThreadRef;
   readonly title: string;
@@ -514,9 +535,21 @@ function InboxView({
 }) {
   const { run, runMany, statusOf, doneToday } = useActions(onChanged);
   const projectOf = useRepoProjects();
-  const [group, setGroup] = useState<InboxGroup | null>(null);
-  const [repo, setRepo] = useState<string>(ALL_REPOS);
-  const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
+  const [group, setGroupState] = useState<InboxGroup | null>(viewMemory.group);
+  const [repo, setRepoState] = useState<string>(viewMemory.repo);
+  const [selectedUrl, setSelectedUrlState] = useState<string | null>(viewMemory.selectedUrl);
+  const setGroup = (value: InboxGroup | null) => {
+    rememberView({ group: value });
+    setGroupState(value);
+  };
+  const setRepo = (value: string) => {
+    rememberView({ repo: value });
+    setRepoState(value);
+  };
+  const setSelectedUrl = (value: string | null) => {
+    rememberView({ selectedUrl: value, shownUrl: value });
+    setSelectedUrlState(value);
+  };
   const [showDone, setShowDone] = useState(false);
   const [bulkRunning, setBulkRunning] = useState(false);
 
@@ -541,7 +574,14 @@ function InboxView({
       : (group ?? GROUP_ORDER.find((candidate) => groupCount(candidate) > 0) ?? "aprobar");
   const visible =
     activeGroup === null ? scoped : scoped.filter((item) => item.group === activeGroup);
-  const selected = visible.find((item) => item.url === selectedUrl) ?? visible[0] ?? null;
+  // With no click yet, the PR on screen stays on screen when a refresh reorders the list.
+  const selected =
+    visible.find((item) => item.url === (selectedUrl ?? viewMemory.shownUrl)) ?? visible[0] ?? null;
+  const selectedOnScreen = selected?.url ?? null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the PR on screen outside React state, so the next refresh or remount shows the same one; it sets no state.
+  useEffect(() => {
+    rememberView({ shownUrl: selectedOnScreen });
+  }, [selectedOnScreen]);
 
   // CI en rojo and Límite: one section per failing check, owner-less PRs counted.
   const byFailure = new Map<string, InboxPr[]>();

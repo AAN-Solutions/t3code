@@ -64,6 +64,8 @@ export interface RawPr {
   readonly kind?: "issue";
   /** Under agent:blocked or needs-a-human: the factory's newest stop comment. */
   readonly stop?: StopComment | null;
+  /** The owner's newest comment time, or null. */
+  readonly ownerReplyAt?: string | null;
 }
 
 /** Who works on a PR now, from the factory's labels (aan-factory gate.mjs: CLAIM, TRIGGERS). */
@@ -149,6 +151,9 @@ const STOP_JQ = `([.comments.nodes[]
 
 const STOPPED_JQ = `([.labels.nodes[].name] | any(. == "agent:blocked" or . == "needs-a-human"))`;
 
+/** jq: when the owner last commented, or null. A reply after the stop comment is an answer. */
+const OWNER_REPLY_JQ = `([.comments.nodes[] | select(.author.login == "${OWNER_LOGIN}") | .createdAt] | last)`;
+
 const REPO_PRS_JQ = `.data.repository as $repo
 | (if $repo.object.text then {kind: "factory", repo: $repo.nameWithOwner, config: $repo.object.text} else empty end),
   ($repo.pullRequests.nodes[] | select(.isDraft | not) | {
@@ -161,11 +166,12 @@ const REPO_PRS_JQ = `.data.repository as $repo
     | {name: (.name // .context), url: (.detailsUrl // .targetUrl)}],
   novedad: (((.body // "") | [capture("(?s)##\\\\s*Novedad[^\\\\n]*\\\\n(?<n>.*?)(\\\\n##\\\\s|$)")] | first | .n) // null),
   images: ([(.body // "") | match("https://github\\\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/blob/[0-9a-f]{7,40}/[A-Za-z0-9._/%-]+\\\\.(png|jpe?g|gif|webp)"; "gi") | .string] | unique | .[0:8]),
-  stop: (if ${STOPPED_JQ} then ${STOP_JQ} else null end)
+  stop: (if ${STOPPED_JQ} then ${STOP_JQ} else null end),
+  ownerReplyAt: ${OWNER_REPLY_JQ}
 }),
   ($repo.issues.nodes[] | {
   kind: "issue", repo: $repo.nameWithOwner, number, title, url, createdAt, updatedAt,
-  labels: [.labels.nodes[].name], stop: ${STOP_JQ}
+  labels: [.labels.nodes[].name], stop: ${STOP_JQ}, ownerReplyAt: ${OWNER_REPLY_JQ}
 })`;
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
@@ -176,6 +182,8 @@ function nativeArg(value: string): string {
 }
 
 const PARALLEL_CALLS = 12;
+/** A normal read takes about 20 s in all; one repo's gh call past this is stuck. */
+const REPO_READ_TIMEOUT_S = 60;
 
 /** Prints one stamp line, one line per factory config, then one line per open non-draft PR. */
 export function searchScript(): string {
@@ -200,7 +208,10 @@ export function searchScript(): string {
     "  $procs += Start-Process -FilePath gh -ArgumentList $argLine -NoNewWindow -PassThru -RedirectStandardOutput $part -RedirectStandardError ($part + '.err')",
     `  while (@($procs | Where-Object { -not $_.HasExited }).Count -ge ${PARALLEL_CALLS}) { Start-Sleep -Milliseconds 50 }`,
     "}",
-    "$procs | Wait-Process -ErrorAction SilentlyContinue",
+    // A stalled gh call (seen once: 19 s of parts, then no output) must not hold the whole read.
+    `$procs | Wait-Process -Timeout ${REPO_READ_TIMEOUT_S} -ErrorAction SilentlyContinue`,
+    "$stuck = @($procs | Where-Object { -not $_.HasExited })",
+    `if ($stuck.Count -gt 0) { $stuck | Stop-Process -Force -ErrorAction SilentlyContinue; [Console]::Error.WriteLine('gh tardó más de ${REPO_READ_TIMEOUT_S} s en ' + $stuck.Count + ' repo(s): esos se leen en la próxima vuelta') }`,
     '\'{"kind":"stamp","at":"\' + (Get-Date).ToUniversalTime().ToString(\'o\') + \'","repos":\' + $repos.Count + \'}\'',
     "Get-ChildItem (Join-Path $parts 'part-*.ndjson') | ForEach-Object { [IO.File]::ReadAllText($_.FullName, $utf8) }",
     "Remove-Item $parts -Recurse -Force -ErrorAction SilentlyContinue",
@@ -484,12 +495,21 @@ export function classify(
   let group: InboxGroup | null = null;
 
   const stopped = BLOCKED_LABELS.some((label) => pr.labels.includes(label));
+  // A stopped item with a trigger or a claim waits on the factory, not the owner: the owner's
+  // trigger launches the run, and the launch takes the stop labels off (aan-factory gate.mjs).
+  if (stopped && handlerOf(pr.labels) !== "nadie") return null;
   const stop = stopped ? stopKind(pr.stop, pr.labels) : null;
   const awaitsApprove = pr.labels.includes("needs-human-review") && !pr.ownerApproved;
+  const answered =
+    pr.stop != null &&
+    pr.ownerReplyAt != null &&
+    Date.parse(pr.ownerReplyAt) > Date.parse(pr.stop.at);
 
   // The factory's order (KINDS): a question or a migration OK first, then the Approve, then a failure.
   if (stop?.kind === "responder") {
     group = "responder";
+    // A bot never clears the stop labels: after an answer, only the owner's trigger resumes it.
+    if (answered) reasons.push("Ya respondiste; falta Reanudar para que la fábrica siga");
     reasons.push(stop.reason);
   } else if (stop?.kind === "migracion" && pr.kind !== "issue") {
     // pr-merge-station.mjs: the owner's OK is an Approve on the PR's final commit.
@@ -635,8 +655,8 @@ export function wrapScript(jobId: string, body: string, cacheAs: string | undefi
     "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
     "$utf8 = New-Object Text.UTF8Encoding $false",
     `New-Item -ItemType Directory -Force "${dir}" | Out-Null`,
-    // Finished jobs' files: the page read them long ago.
-    `Get-ChildItem "${dir}\\job-*" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-30) } | Remove-Item -Force -ErrorAction SilentlyContinue`,
+    // Finished jobs' files and a killed run's parts folder: the page read them long ago.
+    `Get-ChildItem "${dir}\\job-*", "${dir}\\parts-*" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-30) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue`,
     `$out = "${base}.out"; $err = "${base}.err"; $done = "${base}.done"`,
     "$code = 0",
     "try {",
