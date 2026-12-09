@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import {
   type RawPr,
   actionScript,
+  answerOptions,
   classify,
+  stopKind,
   failureHint,
   handlerOf,
   imageCacheName,
@@ -37,14 +39,66 @@ describe("classify", () => {
     );
   });
 
-  it("puts a factory-stopped PR in Límite, with its failing check", () => {
+  it("puts a PR at the factory's run cap in Límite, with its failing check", () => {
     const item = classify(
-      pr({ labels: ["agent:blocked"], ci: "FAILURE", red: [{ name: "test", url: null }] }),
+      pr({
+        labels: ["agent:blocked"],
+        ci: "FAILURE",
+        red: [{ name: "test", url: null }],
+        stop: {
+          body: "#42 had 3 rework runs on this head, the cap is 3.",
+          at: "2026-12-09T00:00:00Z",
+        },
+      }),
       factory,
       null,
     );
     expect(item?.group).toBe("limite");
     expect(item?.failure).toBe("test");
+  });
+
+  it("puts a factory question in Responder, before the Approve", () => {
+    const item = classify(
+      pr({
+        labels: ["needs-a-human", "needs-human-review"],
+        stop: { body: "Opciones:\nA) Mantener el campo\nB) Borrarlo\n¿Cuál prefieres?", at: "x" },
+      }),
+      factory,
+      null,
+    );
+    expect(item?.group).toBe("responder");
+    expect(item?.reasons[0]).toContain("pregunta");
+  });
+
+  it("asks for the migration OK as an Approve", () => {
+    const item = classify(
+      pr({
+        labels: ["agent:blocked"],
+        stop: { body: "Estación de fusiones: espera el OK del dueño para la migración.", at: "x" },
+      }),
+      factory,
+      null,
+    );
+    expect(item?.group).toBe("aprobar");
+  });
+
+  it("puts a stop with no question and no named cause in Bloqueado", () => {
+    expect(classify(pr({ labels: ["agent:blocked"] }), factory, null)?.group).toBe("bloqueado");
+  });
+
+  it("keeps a factory issue that asks the owner", () => {
+    const item = classify(
+      pr({
+        kind: "issue",
+        labels: ["needs-a-human"],
+        ci: null,
+        mergeable: "UNKNOWN",
+        stop: { body: "¿Seguimos con Stripe o con Azul?", at: "x" },
+      }),
+      factory,
+      null,
+    );
+    expect(item?.group).toBe("responder");
   });
 
   it("marks a red PR nobody works on, and one the factory claimed", () => {
@@ -131,9 +185,48 @@ describe("actionScript", () => {
     );
   });
 
+  it("answers on the right kind of item, and resumes the factory", () => {
+    expect(actionScript("responder", target, "Usa Azul")).toContain("gh pr comment 42");
+    expect(actionScript("responder", { ...target, kind: "issue" }, "Usa Azul")).toContain(
+      "gh issue comment 42",
+    );
+    expect(actionScript("reanudar", target, "Usa Azul")).toContain("--add-label agent:implement");
+    expect(actionScript("decide-agente", target)).toContain("Decide tú");
+    expect(() => actionScript("responder", target, " ")).toThrow();
+  });
+
   it("refuses to close without a reason", () => {
     expect(() => actionScript("cerrar", target, "  ")).toThrow();
     expect(actionScript("cerrar", target, "ya está en main")).toContain("--comment");
+  });
+});
+
+describe("answerOptions", () => {
+  it("finds lettered and numbered options", () => {
+    expect(
+      answerOptions("Opciones:\n**A)** Mantener el campo\n- B) Borrarlo").map((o) => o.key),
+    ).toEqual(["A", "B"]);
+    expect(answerOptions("1. Subir el precio\n2. Dejarlo igual").map((o) => o.key)).toEqual([
+      "1",
+      "2",
+    ]);
+  });
+
+  it("offers no buttons for a single line or plain prose", () => {
+    expect(answerOptions("A) Solo una opción")).toEqual([]);
+    expect(answerOptions("¿Seguimos con Stripe o con Azul?")).toEqual([]);
+  });
+});
+
+describe("stopKind", () => {
+  it("names the factory's failure reasons", () => {
+    expect(
+      stopKind({ body: "<!-- factory:conflict head=abc -->\nconflicto", at: "x" }, [
+        "agent:blocked",
+      ]).reason,
+    ).toBe("conflicto");
+    expect(stopKind(null, ["needs-a-human"]).kind).toBe("responder");
+    expect(stopKind(null, ["agent:blocked"]).reason).toBe("sin-causa");
   });
 });
 

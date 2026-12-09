@@ -8,23 +8,40 @@ export function psQuote(value: string): string {
 export const INBOX_OWNERS = ["AAN-Solutions", "AngelDuran23"] as const;
 export const OWNER_LOGIN = "AngelDuran23";
 
-export type InboxGroup = "aprobar" | "fusionar" | "rojo" | "limite" | "conflicto";
+export type InboxGroup =
+  | "responder"
+  | "aprobar"
+  | "fusionar"
+  | "rojo"
+  | "limite"
+  | "conflicto"
+  | "bloqueado";
 
 export const GROUP_ORDER: readonly InboxGroup[] = [
+  "responder",
   "aprobar",
   "fusionar",
   "rojo",
   "limite",
   "conflicto",
+  "bloqueado",
 ];
 
 export const GROUP_LABEL: Record<InboxGroup, string> = {
+  responder: "Responder",
   aprobar: "Aprobar",
   fusionar: "Fusionar",
   rojo: "CI en rojo",
   limite: "Límite de intentos",
   conflicto: "Conflicto",
+  bloqueado: "Bloqueado",
 };
+
+/** The newest factory comment that says why an item stopped (not a claim mark). */
+export interface StopComment {
+  readonly body: string;
+  readonly at: string;
+}
 
 export interface RawPr {
   readonly repo: string;
@@ -43,6 +60,10 @@ export interface RawPr {
   readonly novedad: string | null;
   /** Screenshots the PR body embeds from its repo (`/blob/<sha>/<path>`), at most 8. */
   readonly images?: readonly string[];
+  /** "issue" for an open issue the factory stopped on; PRs omit it. */
+  readonly kind?: "issue";
+  /** Under agent:blocked or needs-a-human: the factory's newest stop comment. */
+  readonly stop?: StopComment | null;
 }
 
 /** Who works on a PR now, from the factory's labels (aan-factory gate.mjs: CLAIM, TRIGGERS). */
@@ -103,14 +124,30 @@ const REPO_PRS_QUERY = `query($owner: String!, $name: String!, $endCursor: Strin
         number title url body createdAt updatedAt isDraft mergeable reviewDecision
         labels(first: 30) { nodes { name } }
         latestOpinionatedReviews(first: 20) { nodes { state author { login } } }
+        comments(last: 6) { nodes { author { login } body createdAt } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state
           contexts(first: 40) { nodes { __typename
             ... on CheckRun { name conclusion detailsUrl }
             ... on StatusContext { context state targetUrl } } } } } } }
       }
     }
+    issues(states: OPEN, first: 50, filterBy: { labels: ["agent:blocked", "needs-a-human"] }) {
+      nodes {
+        number title url createdAt updatedAt
+        labels(first: 30) { nodes { name } }
+        comments(last: 6) { nodes { author { login } body createdAt } }
+      }
+    }
   }
 }`;
+
+/** jq: the newest factory comment that is not a claim mark, as {body, at}; null when none. aan-factory bandeja/classify.mjs. */
+const STOP_JQ = `([.comments.nodes[]
+  | select((.author.login // "") | ascii_downcase | . == "aan-factory" or . == "aan-factory[bot]" or . == "app/aan-factory")
+  | select(.body | test("^\\\\s*<!-- factory:claim run=") | not)] | last
+  | if . then {body: .body[0:3000], at: .createdAt} else null end)`;
+
+const STOPPED_JQ = `([.labels.nodes[].name] | any(. == "agent:blocked" or . == "needs-a-human"))`;
 
 const REPO_PRS_JQ = `.data.repository as $repo
 | (if $repo.object.text then {kind: "factory", repo: $repo.nameWithOwner, config: $repo.object.text} else empty end),
@@ -123,7 +160,12 @@ const REPO_PRS_JQ = `.data.repository as $repo
     | select((.conclusion // .state) as $s | ["FAILURE","ERROR","TIMED_OUT","STARTUP_FAILURE"] | index($s))
     | {name: (.name // .context), url: (.detailsUrl // .targetUrl)}],
   novedad: (((.body // "") | [capture("(?s)##\\\\s*Novedad[^\\\\n]*\\\\n(?<n>.*?)(\\\\n##\\\\s|$)")] | first | .n) // null),
-  images: ([(.body // "") | match("https://github\\\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/blob/[0-9a-f]{7,40}/[A-Za-z0-9._/%-]+\\\\.(png|jpe?g|gif|webp)"; "gi") | .string] | unique | .[0:8])
+  images: ([(.body // "") | match("https://github\\\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/blob/[0-9a-f]{7,40}/[A-Za-z0-9._/%-]+\\\\.(png|jpe?g|gif|webp)"; "gi") | .string] | unique | .[0:8]),
+  stop: (if ${STOPPED_JQ} then ${STOP_JQ} else null end)
+}),
+  ($repo.issues.nodes[] | {
+  kind: "issue", repo: $repo.nameWithOwner, number, title, url, createdAt, updatedAt,
+  labels: [.labels.nodes[].name], stop: ${STOP_JQ}
 })`;
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
@@ -178,9 +220,20 @@ export function detailsScript(reviewPrs: readonly RawPr[]): string {
   return `gh api graphql -f query=${nativeArg(`query { ${fields} }`)} --jq ${nativeArg(jq)}`;
 }
 
-export type InboxAction = "aprobar" | "fusionar" | "reintentar" | "devolver" | "cerrar";
+export type InboxAction =
+  | "responder"
+  | "reanudar"
+  | "decide-agente"
+  | "aprobar"
+  | "fusionar"
+  | "reintentar"
+  | "devolver"
+  | "cerrar";
 
 export const ACTION_LABEL: Record<InboxAction, string> = {
+  responder: "Responder",
+  reanudar: "Responder y reanudar",
+  "decide-agente": "Que decida el agente",
   aprobar: "Aprobar",
   fusionar: "Fusionar",
   reintentar: "Reintentar",
@@ -188,8 +241,17 @@ export const ACTION_LABEL: Record<InboxAction, string> = {
   cerrar: "Cerrar",
 };
 
+/** The owner's answer when the agent should go with its own recommendation. */
+export const AGENT_DECIDES_TEXT =
+  "Decide tú: sigue con tu recomendación y explica en el PR qué elegiste y por qué.";
+
 /** What each action does, in the owner's words: shown under the button before the click. */
 export const ACTION_HINT: Record<InboxAction, string> = {
+  responder:
+    "Publica tu respuesta como comentario de AngelDuran23. La fábrica la lee en su próxima corrida.",
+  reanudar: "Publica tu respuesta y pone agent:implement: la fábrica sigue ahora con tu respuesta.",
+  "decide-agente":
+    "Responde «decide tú, sigue con tu recomendación» y pone agent:implement: el agente elige y explica por qué.",
   aprobar:
     "Approve de GitHub como AngelDuran23. En un repo de la fábrica, la fábrica fusiona cuando el CI esté verde.",
   fusionar: "Pone el PR en la cola de pr-merge-green en aan-vps. Solo fusiona con el CI en verde.",
@@ -200,21 +262,40 @@ export const ACTION_HINT: Record<InboxAction, string> = {
 };
 
 export const GROUP_ACTIONS: Record<InboxGroup, readonly InboxAction[]> = {
+  responder: ["responder", "reanudar", "decide-agente", "cerrar"],
   aprobar: ["aprobar", "cerrar"],
   fusionar: ["fusionar", "cerrar"],
   rojo: ["devolver", "cerrar"],
   limite: ["reintentar", "cerrar"],
   conflicto: ["devolver", "cerrar"],
+  bloqueado: ["devolver", "cerrar"],
 };
 
 /** The command an owner's click runs on this PC. Only a click calls it. */
 export function actionScript(
   action: InboxAction,
-  pr: { repo: string; number: number },
+  pr: { repo: string; number: number; kind?: "issue" | undefined },
   reason?: string,
 ): string {
   const target = `${pr.number} -R ${psQuote(pr.repo)}`;
+  const cli = pr.kind === "issue" ? "gh issue" : "gh pr";
+  const comment = (text: string) => {
+    const body = text.trim();
+    if (!body) throw new Error("Escribe tu respuesta.");
+    return `${cli} comment ${target} --body ${nativeArg(body)}`;
+  };
   switch (action) {
+    case "responder":
+      return comment(reason ?? "");
+    case "reanudar":
+      return [comment(reason ?? ""), `${cli} edit ${target} --add-label agent:implement`].join(
+        "; ",
+      );
+    case "decide-agente":
+      return [
+        comment(AGENT_DECIDES_TEXT),
+        `${cli} edit ${target} --add-label agent:implement`,
+      ].join("; ");
     case "aprobar":
       return `gh pr review ${target} --approve`;
     case "fusionar":
@@ -225,11 +306,11 @@ export function actionScript(
         `gh pr edit ${target} --add-label agent:review`,
       ].join("; ");
     case "devolver":
-      return `gh pr edit ${target} --add-label agent:implement`;
+      return `${cli} edit ${target} --add-label agent:implement`;
     case "cerrar": {
       const text = (reason ?? "").trim();
       if (!text) throw new Error("Escribe la razón del cierre.");
-      return `gh pr close ${target} --comment ${nativeArg(text.replace(/\r?\n/g, " "))}`;
+      return `${cli} close ${target} --comment ${nativeArg(text.replace(/\r?\n/g, " "))}`;
     }
   }
 }
@@ -292,6 +373,102 @@ function explanation(pr: RawPr): { headline: string; line: string | null } {
 
 const BLOCKED_LABELS = ["agent:blocked", "needs-a-human"];
 
+// A port of aan-factory bandeja/classify.mjs (FAILURES, asksOwner, asksMigrationOk), so the inbox and
+// the factory agree on why an item stopped.
+const prose = (body: string) => body.replace(/<!--[\s\S]*?-->/g, "");
+const STATION = /^Estación de fusiones:/;
+const FAILURES: ReadonlyArray<readonly [string, (body: string) => boolean]> = [
+  ["tope-de-corridas", (b) => /had \d+ (?:rework )?runs[^.]*, the cap is \d+/.test(b)],
+  ["corrida-detenida", (b) => /\*\*The factory stopped this run:\*\*/.test(b)],
+  ["reclamo-soltado", (b) => /\*\*The factory released the claim on #\d+:\*\*/.test(b)],
+  [
+    "conflicto",
+    (b) =>
+      /^<!-- factory:conflict head=/.test(b) || (STATION.test(b) && /`fuera-conflicto/.test(b)),
+  ],
+  [
+    "ci-roja",
+    (b) =>
+      /^<!-- factory:ci state=red /.test(b) ||
+      (STATION.test(b) && /`fuera-rojo/.test(b)) ||
+      /runner failure|falla del runner/i.test(b),
+  ],
+  [
+    "espera-otro",
+    (b) =>
+      /^(?:\*\*)?\s*(?:Bloqueado por|Blocked by|Espera a|Waits (?:on|for))\s+(?:PR\s+)?#?\d+/i.test(
+        prose(b).trim(),
+      ),
+  ],
+  [
+    "estacion",
+    (b) =>
+      (STATION.test(b) && /salió de la cola/.test(b)) ||
+      /\*\*The merge station refused #\d+/.test(b) ||
+      /\*\*The factory did not send #\d+ to the merge station:\*\*/.test(b),
+  ],
+  ["bloqueo-de-la-fabrica", (b) => /\*\*The factory blocked #\d+:\*\*/.test(b)],
+];
+
+const FAILURE_REASON: Record<string, string> = {
+  "tope-de-corridas": "La fábrica llegó a su tope de corridas",
+  "corrida-detenida": "La fábrica detuvo la corrida",
+  "reclamo-soltado": "La fábrica soltó el reclamo",
+  conflicto: "Conflicto con la rama base",
+  "ci-roja": "El CI quedó en rojo",
+  "espera-otro": "Espera otro PR o issue",
+  estacion: "La estación de fusiones lo sacó de la cola",
+  "bloqueo-de-la-fabrica": "La fábrica lo bloqueó",
+  "sin-causa": "La fábrica se detuvo sin decir por qué",
+};
+
+const asksOwner = (body: string) => {
+  const text = prose(body)
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]*`/g, "");
+  return (
+    /[?¿]/.test(text) ||
+    /\b(?:Opciones|Options|Recomendad[oa]|recommended|Responde|Reply)\b/i.test(text)
+  );
+};
+
+const asksMigrationOk = (body: string) =>
+  STATION.test(body) && /OK del dueño/.test(body) && !/llegó el OK del dueño/.test(body);
+
+/** Why a stopped item (agent:blocked or needs-a-human) waits: a question, a migration OK, or a failure. */
+export function stopKind(
+  stop: StopComment | null | undefined,
+  labels: readonly string[],
+): { kind: "responder" | "migracion" | "falla"; reason: string } {
+  const body = stop?.body.trimStart() ?? "";
+  if (stop && asksMigrationOk(body))
+    return { kind: "migracion", reason: "La estación espera tu OK para la migración" };
+  const failure = stop ? FAILURES.find(([, test]) => test(body)) : undefined;
+  if (failure) return { kind: "falla", reason: failure[0] };
+  if (stop && asksOwner(body))
+    return { kind: "responder", reason: "La fábrica te hace una pregunta" };
+  return labels.includes("needs-a-human")
+    ? { kind: "responder", reason: "La fábrica pide que una persona lo mire" }
+    : { kind: "falla", reason: "sin-causa" };
+}
+
+/** Answer options an agent lists ("**A)** …", "1. …", "- Opción B: …"): one quick-reply button each. */
+export function answerOptions(body: string): ReadonlyArray<{ key: string; label: string }> {
+  const options: { key: string; label: string }[] = [];
+  for (const raw of prose(body).split(/\r?\n/)) {
+    const line = raw.replace(/\*\*/g, "").trim();
+    const match =
+      /^(?:[-*]\s*)?(?:Opci[oó]n\s+)?([A-H])[).:\]-]\s+(.{3,})$/i.exec(line) ??
+      /^(?:[-*]\s*)?Option\s+([A-H])[).:-]?\s+(.{3,})$/i.exec(line) ??
+      /^([1-8])[.)]\s+(.{3,})$/.exec(line);
+    if (!match) continue;
+    const key = match[1]!.toUpperCase();
+    if (options.some((option) => option.key === key)) continue;
+    options.push({ key, label: match[2]!.slice(0, 140) });
+  }
+  return options.length >= 2 ? options.slice(0, 6) : [];
+}
+
 export function classify(
   pr: RawPr,
   factoryConfig: FactoryConfig | null,
@@ -306,29 +483,47 @@ export function classify(
   const reasons: string[] = [];
   let group: InboxGroup | null = null;
 
-  if (pr.mergeable === "CONFLICTING") {
-    group = "conflicto";
-    reasons.push("Conflicto con la rama base");
-  } else if (BLOCKED_LABELS.some((label) => pr.labels.includes(label))) {
-    group = "limite";
-    reasons.push(
-      `La fábrica se detuvo: ${pr.labels.filter((label) => BLOCKED_LABELS.includes(label)).join(", ")}`,
-    );
-  } else if (pr.ci === "FAILURE" || pr.ci === "ERROR") {
-    group = "rojo";
-    reasons.push(
-      pr.red.length > 0
-        ? `Check en rojo: ${pr.red.map((check) => check.name).join(", ")}`
-        : "CI en rojo",
-    );
-  } else if (pr.labels.includes("needs-human-review") && !pr.ownerApproved) {
+  const stopped = BLOCKED_LABELS.some((label) => pr.labels.includes(label));
+  const stop = stopped ? stopKind(pr.stop, pr.labels) : null;
+  const awaitsApprove = pr.labels.includes("needs-human-review") && !pr.ownerApproved;
+
+  // The factory's order (KINDS): a question or a migration OK first, then the Approve, then a failure.
+  if (stop?.kind === "responder") {
+    group = "responder";
+    reasons.push(stop.reason);
+  } else if (stop?.kind === "migracion" && pr.kind !== "issue") {
+    // pr-merge-station.mjs: the owner's OK is an Approve on the PR's final commit.
+    group = "aprobar";
+    reasons.push("La estación de fusiones espera tu OK para la migración: tu Approve lo da");
+  } else if (awaitsApprove && pr.kind !== "issue") {
     group = "aprobar";
     reasons.push(
       riskCategories.length > 0
         ? `Ruta riesgosa: ${riskCategories.join(", ")}`
         : "Etiqueta needs-human-review",
     );
-  } else if (!factory && pr.ci === "SUCCESS" && pr.mergeable === "MERGEABLE") {
+  } else if (pr.mergeable === "CONFLICTING" || stop?.reason === "conflicto") {
+    group = "conflicto";
+    reasons.push("Conflicto con la rama base");
+  } else if (stop?.reason === "tope-de-corridas") {
+    group = "limite";
+    reasons.push(FAILURE_REASON["tope-de-corridas"]!);
+  } else if (stop && stop.reason !== "ci-roja") {
+    group = "bloqueado";
+    reasons.push(FAILURE_REASON[stop.reason] ?? stop.reason);
+  } else if (pr.ci === "FAILURE" || pr.ci === "ERROR" || stop?.reason === "ci-roja") {
+    group = "rojo";
+    reasons.push(
+      pr.red.length > 0
+        ? `Check en rojo: ${pr.red.map((check) => check.name).join(", ")}`
+        : "CI en rojo",
+    );
+  } else if (
+    !factory &&
+    pr.kind !== "issue" &&
+    pr.ci === "SUCCESS" &&
+    pr.mergeable === "MERGEABLE"
+  ) {
     group = "fusionar";
     reasons.push("CI verde, fuera de la fábrica: espera la fusión");
   }
@@ -337,7 +532,9 @@ export function classify(
   const failure =
     group === "rojo" || group === "limite"
       ? (pr.red[0]?.name ?? (pr.ci === "FAILURE" ? "sin check" : null))
-      : null;
+      : group === "bloqueado"
+        ? (reasons[0] ?? null)
+        : null;
   return {
     ...pr,
     group,

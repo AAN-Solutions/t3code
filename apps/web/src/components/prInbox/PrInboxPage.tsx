@@ -2,9 +2,15 @@
 import * as Cause from "effect/Cause";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { visibleThreadPullRequests } from "@t3tools/client-runtime/thread-pull-requests";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import { CheckIcon, ExternalLinkIcon, LoaderIcon, RefreshCwIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ExternalLinkIcon,
+  LoaderIcon,
+  MessageCircleQuestionIcon,
+  RefreshCwIcon,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { ProjectFavicon } from "~/components/ProjectFavicon";
@@ -23,7 +29,8 @@ import { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
 import { isElectron } from "~/env";
 import { cn } from "~/lib/utils";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
-import { useProjects, useQuietThreadShell } from "~/state/entities";
+import { useProjects, useQuietThreadShell, useQuietThreadShells } from "~/state/entities";
+import { buildThreadRouteParams } from "~/threadRoutes";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import { useAtomCommand } from "~/state/use-atom-command";
 
@@ -69,9 +76,33 @@ type DetailsRow = {
 };
 
 function buildState(searchText: string, detailsText: string | null): InboxState {
-  const rows = parseNdjson<RawPr & { kind?: string; at?: string; config?: string }>(searchText);
+  const rows = parseNdjson<Omit<RawPr, "kind"> & { kind?: string; at?: string; config?: string }>(
+    searchText,
+  );
   const stamp = rows.find((row) => row.kind === "stamp")?.at;
-  const prs = rows.filter((row) => typeof row.number === "number");
+  const seen = new Set<string>();
+  const prs: RawPr[] = [];
+  for (const row of rows) {
+    // A repo with two pages of PRs prints its issues twice.
+    if (typeof row.number !== "number" || seen.has(row.url)) continue;
+    seen.add(row.url);
+    const { kind: rowKind, at: _at, config: _config, ...fields } = row;
+    prs.push(
+      rowKind === "issue"
+        ? {
+            ...fields,
+            kind: "issue",
+            isDraft: false,
+            mergeable: "UNKNOWN",
+            reviewDecision: null,
+            ownerApproved: false,
+            ci: null,
+            red: [],
+            novedad: null,
+          }
+        : fields,
+    );
+  }
   const configs = new Map<string, FactoryConfig | null>();
   for (const row of rows) {
     if (row.kind !== "factory" || !row.config) continue;
@@ -138,7 +169,9 @@ function useInboxData() {
       const prs = parseNdjson<RawPr>(search.value.stdout).filter(
         (pr) => typeof pr.number === "number",
       );
-      const reviewPrs = prs.filter((pr) => pr.labels.includes("needs-human-review"));
+      const reviewPrs = prs.filter(
+        (pr) => pr.kind !== "issue" && pr.labels?.includes("needs-human-review"),
+      );
       const details = await runJob({
         environmentId,
         script: detailsScript(reviewPrs),
@@ -408,6 +441,60 @@ function PrRow({
 
 const ALL_REPOS = "__all__";
 
+interface WaitingThread {
+  readonly ref: ScopedThreadRef;
+  readonly title: string;
+  readonly why: string;
+  readonly at: string;
+}
+
+/** T3 threads, on every connected environment, that wait on the owner: a question, an approval or a plan. */
+function useWaitingThreads(): readonly WaitingThread[] {
+  const threads = useQuietThreadShells();
+  return threads
+    .filter(
+      (thread) =>
+        thread.archivedAt === null &&
+        (thread.hasPendingUserInput ||
+          thread.hasPendingApprovals ||
+          thread.hasActionableProposedPlan),
+    )
+    .map((thread) => ({
+      ref: scopeThreadRef(thread.environmentId, thread.id),
+      title: thread.title,
+      why: thread.hasPendingUserInput
+        ? "Te hace una pregunta"
+        : thread.hasPendingApprovals
+          ? "Espera tu aprobación"
+          : "Tiene un plan para aprobar",
+      at: thread.pendingUserInputAt ?? thread.updatedAt,
+    }))
+    .toSorted((a, b) => a.at.localeCompare(b.at));
+}
+
+function WaitingThreadRow({ thread, now }: { thread: WaitingThread; now: number }) {
+  const navigate = useNavigate();
+  return (
+    <button
+      type="button"
+      onClick={() =>
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(thread.ref),
+        })
+      }
+      className="flex w-full flex-col gap-0.5 border-b px-3 py-2 text-left hover:bg-accent"
+    >
+      <span className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+        <MessageCircleQuestionIcon className="size-3.5 text-warning" />
+        <span>Hilo de T3 · {thread.why}</span>
+        <span className="ml-auto">{ageLabel(thread.at, now)}</span>
+      </span>
+      <span className="truncate text-sm font-medium">{thread.title} ↗</span>
+    </button>
+  );
+}
+
 function InboxView({
   items,
   now,
@@ -444,12 +531,14 @@ function InboxView({
   const repos = [...new Set(items.map((item) => item.repo))].toSorted((a, b) =>
     repoName(a).localeCompare(repoName(b)),
   );
+  const waitingThreads = useWaitingThreads();
+  const groupCount = (candidate: InboxGroup) =>
+    scoped.filter((item) => item.group === candidate).length +
+    (candidate === "responder" && repo === ALL_REPOS ? waitingThreads.length : 0);
   const activeGroup =
     threadKeys !== null
       ? null
-      : (group ??
-        GROUP_ORDER.find((candidate) => scoped.some((item) => item.group === candidate)) ??
-        "aprobar");
+      : (group ?? GROUP_ORDER.find((candidate) => groupCount(candidate) > 0) ?? "aprobar");
   const visible =
     activeGroup === null ? scoped : scoped.filter((item) => item.group === activeGroup);
   const selected = visible.find((item) => item.url === selectedUrl) ?? visible[0] ?? null;
@@ -496,7 +585,7 @@ function InboxView({
       ) : (
         <div className="flex flex-wrap items-center gap-1.5">
           {GROUP_ORDER.map((candidate) => {
-            const count = scoped.filter((item) => item.group === candidate).length;
+            const count = groupCount(candidate);
             return (
               <Button
                 key={candidate}
@@ -545,6 +634,25 @@ function InboxView({
       <div className="grid min-h-[28rem] grid-cols-1 gap-3 @3xl/pr-inbox:grid-cols-[minmax(0,24rem)_1fr]">
         <div className="flex flex-col gap-2">
           <div className="flex max-h-[70vh] flex-col overflow-y-auto rounded-lg border">
+            {activeGroup === "responder" && repo === ALL_REPOS && waitingThreads.length > 0 ? (
+              <div>
+                <div className="sticky top-0 z-10 border-b bg-muted/80 px-3 py-1.5 text-xs font-semibold backdrop-blur">
+                  Hilos de T3 que esperan tu respuesta {waitingThreads.length}
+                </div>
+                {waitingThreads.map((thread) => (
+                  <WaitingThreadRow
+                    key={`${thread.ref.environmentId}:${thread.ref.threadId}`}
+                    thread={thread}
+                    now={now}
+                  />
+                ))}
+                {visible.length > 0 ? (
+                  <div className="sticky top-0 z-10 border-b bg-muted/80 px-3 py-1.5 text-xs font-semibold backdrop-blur">
+                    La fábrica pregunta {visible.length}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {sections.map(([failure, sectionItems]) => {
               const ownerless = sectionItems.filter(
                 (item) => item.handler === "nadie" && item.factory,

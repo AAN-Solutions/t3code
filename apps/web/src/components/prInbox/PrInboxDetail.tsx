@@ -11,6 +11,8 @@ import { localJobCommand, readCachedFile } from "./localJob";
 import {
   ACTION_HINT,
   ACTION_LABEL,
+  AGENT_DECIDES_TEXT,
+  answerOptions,
   GROUP_ACTIONS,
   HANDLER_LABEL,
   type InboxAction,
@@ -209,6 +211,99 @@ function StatusLine({ status }: { status: ActionStatus }) {
   );
 }
 
+/** The factory's question, its options as one-click answers, "let the agent decide", and a free answer. */
+function AnswerBox({
+  pr,
+  busy,
+  onAction,
+}: {
+  pr: InboxPr;
+  busy: boolean;
+  onAction: (action: InboxAction, text?: string) => void;
+}) {
+  const [text, setText] = useState("");
+  const question = pr.stop?.body.replace(/<!--[\s\S]*?-->/g, "").trim() ?? "";
+  const options = answerOptions(pr.stop?.body ?? "");
+  const noun = pr.kind === "issue" ? "el issue" : "el PR";
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/5 p-3">
+      <span className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+        La fábrica pregunta{pr.stop ? ` · ${new Date(pr.stop.at).toLocaleString("es-DO")}` : ""}
+      </span>
+      {question ? (
+        <div className="max-h-72 overflow-y-auto text-sm whitespace-pre-wrap">{question}</div>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          No dejó una pregunta escrita. Abre {noun} para ver el contexto, o deja que el agente
+          decida.
+        </p>
+      )}
+
+      {options.length > 0 ? (
+        <div className="flex flex-col gap-1">
+          <span className="text-2xs text-muted-foreground">
+            Elige una opción (responde y reanuda):
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {options.map((option) => (
+              <Button
+                key={option.key}
+                size="xs"
+                // The agent's own pick stands out: "(recomendado)" in its text.
+                variant={/recomend/i.test(option.label) ? "default" : "outline"}
+                disabled={busy}
+                title={option.label}
+                onClick={() => onAction("reanudar", `Opción ${option.key}: ${option.label}`)}
+              >
+                {/recomend/i.test(option.label) ? "★ " : ""}
+                {option.key} ·{" "}
+                {option.label.length > 48 ? `${option.label.slice(0, 48)}…` : option.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <textarea
+        className="min-h-16 rounded-md border bg-background p-2 text-sm"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        placeholder="Tu respuesta…"
+        aria-label="Tu respuesta"
+      />
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          disabled={busy || text.trim() === ""}
+          onClick={() => onAction("reanudar", text)}
+        >
+          {ACTION_LABEL.reanudar}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy || text.trim() === ""}
+          onClick={() => onAction("responder", text)}
+        >
+          Solo responder
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={busy}
+          onClick={() => onAction("decide-agente")}
+        >
+          {ACTION_LABEL["decide-agente"]}
+        </Button>
+      </div>
+      <p className="text-2xs text-muted-foreground">
+        «Responder y reanudar» y las opciones ponen agent:implement para que la fábrica siga. «Que
+        decida el agente» responde: «{AGENT_DECIDES_TEXT}»
+      </p>
+    </div>
+  );
+}
+
 export function PrDetail({
   pr,
   now,
@@ -226,9 +321,16 @@ export function PrDetail({
   const [reason, setReason] = useState("");
   const [hovered, setHovered] = useState<InboxAction | null>(null);
   const busy = status?.phase === "running";
-  const actions = GROUP_ACTIONS[pr.group];
-  const primary = actions[0]!;
-  const showHandler = pr.group === "rojo" || pr.group === "limite" || pr.group === "conflicto";
+  // Responder answers in its own box; only Cerrar stays in the button row.
+  const answering = pr.group === "responder";
+  const actions: readonly InboxAction[] = answering ? ["cerrar"] : GROUP_ACTIONS[pr.group];
+  const primary = answering ? null : actions[0]!;
+  const showHandler =
+    pr.group === "rojo" ||
+    pr.group === "limite" ||
+    pr.group === "conflicto" ||
+    pr.group === "bloqueado";
+  const noun = pr.kind === "issue" ? "Issue" : "PR";
 
   return (
     <article className="flex flex-col gap-3 rounded-lg border bg-card p-4 text-card-foreground">
@@ -242,20 +344,30 @@ export function PrDetail({
       <h3 className="text-lg font-semibold">{pr.headline}</h3>
       {pr.line ? <p className="text-muted-foreground">{pr.line}</p> : null}
       {pr.headline !== pr.title ? (
-        <p className="text-xs text-muted-foreground">PR: {pr.title}</p>
+        <p className="text-xs text-muted-foreground">
+          {noun}: {pr.title}
+        </p>
       ) : null}
 
       <div className="flex flex-col gap-1 rounded-md bg-muted/40 p-2 text-sm">
         <span className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-          Por qué espera por ti
+          {answering ? "Por qué necesita a una persona" : "Por qué espera por ti"}
         </span>
         {pr.reasons.map((reasonText) => (
           <span key={reasonText} className="text-warning">
             {reasonText}
           </span>
         ))}
-        {pr.failure ? (
+        {pr.failure && (pr.group === "rojo" || pr.group === "limite") ? (
           <span className="text-xs text-foreground">Cómo: {failureHint(pr.failure)}</span>
+        ) : null}
+        {pr.group === "bloqueado" && pr.stop ? (
+          <span className="text-xs whitespace-pre-wrap text-foreground">
+            {pr.stop.body
+              .replace(/<!--[\s\S]*?-->/g, "")
+              .trim()
+              .slice(0, 600)}
+          </span>
         ) : null}
         {pr.red.slice(0, 3).map((check) =>
           check.url ? (
@@ -265,11 +377,14 @@ export function PrDetail({
           ) : null,
         )}
         <span className="text-xs text-muted-foreground">
-          <CiBadge pr={pr} /> · abierto {ageLabel(pr.createdAt, now)} ·{" "}
+          {pr.kind === "issue" ? "Issue" : <CiBadge pr={pr} />} · abierto{" "}
+          {ageLabel(pr.createdAt, now)} ·{" "}
           {pr.factory ? "repo de la fábrica" : "fuera de la fábrica"}
           {pr.labels.length > 0 ? ` · ${pr.labels.join(", ")}` : ""}
         </span>
       </div>
+
+      {answering ? <AnswerBox pr={pr} busy={busy} onAction={onAction} /> : null}
 
       <Screenshots key={pr.url} urls={pr.images ?? []} />
 
@@ -322,7 +437,9 @@ export function PrDetail({
               </Button>
             ))}
           </div>
-          <p className="text-xs text-muted-foreground">{ACTION_HINT[hovered ?? primary]}</p>
+          {(hovered ?? primary) ? (
+            <p className="text-xs text-muted-foreground">{ACTION_HINT[(hovered ?? primary)!]}</p>
+          ) : null}
         </div>
       )}
 
