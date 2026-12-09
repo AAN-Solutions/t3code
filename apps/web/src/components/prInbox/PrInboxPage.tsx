@@ -1,9 +1,21 @@
 /* oxlint-disable t3code/no-untranslated-copy -- es-DO copy for one owner (AAN); this fork never ships upstream, so it skips the translation catalog. */
 import * as Cause from "effect/Cause";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { visibleThreadPullRequests } from "@t3tools/client-runtime/thread-pull-requests";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { CheckIcon, ExternalLinkIcon, LoaderIcon, RefreshCwIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import { ProjectFavicon } from "~/components/ProjectFavicon";
 import { Button } from "~/components/ui/button";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
 import { SidebarInset } from "~/components/ui/sidebar";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "~/components/WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "~/components/WorkspacePageContainer";
@@ -11,15 +23,17 @@ import { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
 import { isElectron } from "~/env";
 import { cn } from "~/lib/utils";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
+import { useProjects, useQuietThreadShell } from "~/state/entities";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { localJobCommand, readCachedFile } from "./localJob";
+import { type ActionStatus, ExternalLink, HandlerBadge, PrDetail } from "./PrInboxDetail";
 import {
   ACTION_HINT,
   ACTION_LABEL,
   type FactoryConfig,
-  GROUP_ACTIONS,
+  failureHint,
   GROUP_LABEL,
   GROUP_ORDER,
   type InboxAction,
@@ -179,50 +193,36 @@ function useInboxData() {
   return { state, refreshing, error, refresh, clock };
 }
 
-function ExternalLink({
-  href,
-  children,
-  className,
-}: {
-  href: string;
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      className={cn("underline-offset-2 hover:underline", className)}
-    >
-      {children}
-    </a>
-  );
-}
-
-function CiBadge({ pr }: { pr: InboxPr }) {
-  const red = pr.ci === "FAILURE" || pr.ci === "ERROR";
-  const tone =
-    pr.ci === "SUCCESS" ? "text-success" : red ? "text-destructive" : "text-muted-foreground";
-  const label =
-    pr.ci === "SUCCESS"
-      ? "CI verde"
-      : red
-        ? "CI en rojo"
-        : pr.ci === null
-          ? "Sin CI"
-          : "CI corriendo";
-  return <span className={tone}>{label}</span>;
-}
-
-/** What happened to a PR after the owner's click, kept until the next refresh drops or moves it. */
-type ActionStatus =
-  | { readonly phase: "running"; readonly action: InboxAction }
-  | { readonly phase: "done"; readonly action: InboxAction; readonly output: string }
-  | { readonly phase: "failed"; readonly action: InboxAction; readonly output: string };
-
 /** Clicks survive a remount; the next refresh shows GitHub's state. */
 const actionStatusByUrl = new Map<string, ActionStatus>();
+
+interface DoneEntry {
+  readonly url: string;
+  readonly repo: string;
+  readonly number: number;
+  readonly headline: string;
+  readonly action: InboxAction;
+  readonly at: number;
+}
+
+const doneKey = () => `aan-pr-inbox:done:${new Date().toISOString().slice(0, 10)}`;
+
+function readDoneToday(): DoneEntry[] {
+  try {
+    const raw = window.localStorage.getItem(doneKey());
+    return raw ? (JSON.parse(raw) as DoneEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeDoneToday(entries: readonly DoneEntry[]) {
+  try {
+    window.localStorage.setItem(doneKey(), JSON.stringify(entries.slice(-200)));
+  } catch {
+    // A private window or blocked storage: the list lives for this session only.
+  }
+}
 
 function useActions(onChanged: () => void) {
   const environmentId = usePrimaryEnvironmentId();
@@ -231,11 +231,13 @@ function useActions(onChanged: () => void) {
     reportFailure: false,
   });
   const [, setVersion] = useState(0);
+  const [doneToday, setDoneToday] = useState<DoneEntry[]>(readDoneToday);
+  const bump = () => setVersion((value) => value + 1);
 
-  const run = async (pr: InboxPr, action: InboxAction, reason?: string) => {
-    if (environmentId === null) return;
-    const current = actionStatusByUrl.get(pr.url);
-    if (current?.phase === "running") return;
+  /** Runs one action; true when GitHub accepted it. */
+  const run = async (pr: InboxPr, action: InboxAction, reason?: string): Promise<boolean> => {
+    if (environmentId === null) return false;
+    if (actionStatusByUrl.get(pr.url)?.phase === "running") return false;
     let script: string;
     try {
       script = actionScript(action, pr, reason);
@@ -245,20 +247,32 @@ function useActions(onChanged: () => void) {
         action,
         output: cause instanceof Error ? cause.message : String(cause),
       });
-      setVersion((value) => value + 1);
-      return;
+      bump();
+      return false;
     }
     actionStatusByUrl.set(pr.url, { phase: "running", action });
-    setVersion((value) => value + 1);
+    bump();
     const result = await runJob({ environmentId, script });
-    if (result._tag === "Success" && result.value.exitCode === 0) {
+    const ok = result._tag === "Success" && result.value.exitCode === 0;
+    if (ok) {
       actionStatusByUrl.set(pr.url, {
         phase: "done",
         action,
         output: (result.value.stdout || result.value.stderr).trim(),
       });
-      // GitHub takes a moment to show the new state everywhere.
-      window.setTimeout(onChanged, 4000);
+      const entry: DoneEntry = {
+        url: pr.url,
+        repo: pr.repo,
+        number: pr.number,
+        headline: pr.headline,
+        action,
+        at: Date.now(),
+      };
+      setDoneToday((current) => {
+        const next = [...current.filter((item) => item.url !== pr.url), entry];
+        writeDoneToday(next);
+        return next;
+      });
     } else {
       actionStatusByUrl.set(pr.url, {
         phase: "failed",
@@ -273,227 +287,367 @@ function useActions(onChanged: () => void) {
             : failureText(result.cause),
       });
     }
-    setVersion((value) => value + 1);
+    bump();
+    return ok;
   };
 
-  return { run, statusOf: (pr: InboxPr) => actionStatusByUrl.get(pr.url) ?? null };
+  /** One action on many PRs, one after another; refreshes once at the end. */
+  const runMany = async (prs: readonly InboxPr[], action: InboxAction) => {
+    for (const pr of prs) await run(pr, action);
+    window.setTimeout(onChanged, 4000);
+  };
+
+  return {
+    run: async (pr: InboxPr, action: InboxAction, reason?: string) => {
+      const ok = await run(pr, action, reason);
+      // GitHub takes a moment to show the new state everywhere.
+      if (ok) window.setTimeout(onChanged, 4000);
+      return ok;
+    },
+    runMany,
+    statusOf: (pr: InboxPr) => actionStatusByUrl.get(pr.url) ?? null,
+    doneToday,
+  };
 }
 
-function StatusLine({ status }: { status: ActionStatus }) {
-  if (status.phase === "running") {
+const repoName = (nameWithOwner: string) =>
+  (nameWithOwner.split("/")[1] ?? nameWithOwner).toLowerCase();
+const prKey = (nameWithOwner: string, number: number) => `${repoName(nameWithOwner)}#${number}`;
+
+const MONOGRAM_TONES = [
+  "bg-sky-500/20 text-sky-600 dark:text-sky-300",
+  "bg-emerald-500/20 text-emerald-600 dark:text-emerald-300",
+  "bg-amber-500/20 text-amber-700 dark:text-amber-300",
+  "bg-rose-500/20 text-rose-600 dark:text-rose-300",
+  "bg-violet-500/20 text-violet-600 dark:text-violet-300",
+  "bg-teal-500/20 text-teal-600 dark:text-teal-300",
+];
+
+/** The repo's T3 project (icon and color), matched by repo name: repos moved from AngelDuran23 to AAN-Solutions. */
+function useRepoProjects() {
+  const environmentId = usePrimaryEnvironmentId();
+  const projects = useProjects().filter((project) => project.environmentId === environmentId);
+  return (nameWithOwner: string) => {
+    const name = repoName(nameWithOwner);
     return (
-      <div className="flex items-center gap-2 text-sm text-muted-foreground">
-        <LoaderIcon className="size-4 animate-spin" /> {ACTION_LABEL[status.action]}: corriendo…
-      </div>
+      projects.find((project) => project.repositoryIdentity?.name?.toLowerCase() === name) ?? null
     );
-  }
+  };
+}
+
+function RepoAvatar({
+  repo,
+  projectOf,
+  className,
+}: {
+  repo: string;
+  projectOf: ReturnType<typeof useRepoProjects>;
+  className?: string;
+}) {
+  const project = projectOf(repo);
+  if (project)
+    return <ProjectFavicon project={project} className={cn("size-4 shrink-0", className)} />;
+  const name = repoName(repo);
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
   return (
-    <div
+    <span
       className={cn(
-        "flex flex-col gap-1 rounded-md border p-2 text-sm",
-        status.phase === "done"
-          ? "border-success/40 text-success"
-          : "border-destructive/40 text-destructive",
+        "inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-2xs font-bold uppercase",
+        MONOGRAM_TONES[hash % MONOGRAM_TONES.length],
+        className,
       )}
+      aria-hidden
     >
-      <div className="flex items-center gap-1.5 font-medium">
-        {status.phase === "done" ? <CheckIcon className="size-4" /> : null}
-        {ACTION_LABEL[status.action]}: {status.phase === "done" ? "hecho" : "falló"}
-      </div>
-      {status.output ? (
-        <pre className="max-h-32 overflow-auto font-mono text-2xs whitespace-pre-wrap text-muted-foreground">
-          {status.output}
-        </pre>
-      ) : null}
-    </div>
+      {name.slice(0, 1)}
+    </span>
   );
 }
 
-function PrDetail({
+function PrRow({
   pr,
   now,
+  selected,
   status,
-  onAction,
+  projectOf,
+  onSelect,
 }: {
   pr: InboxPr;
   now: number;
+  selected: boolean;
   status: ActionStatus | null;
-  onAction: (action: InboxAction, reason?: string) => void;
+  projectOf: ReturnType<typeof useRepoProjects>;
+  onSelect: () => void;
 }) {
-  const [closing, setClosing] = useState(false);
-  const [reason, setReason] = useState("");
-  const [hovered, setHovered] = useState<InboxAction | null>(null);
-  const busy = status?.phase === "running";
-  const actions = GROUP_ACTIONS[pr.group];
-  const primary = actions[0]!;
-
   return (
-    <article className="flex flex-col gap-3 rounded-lg border bg-card p-4 text-card-foreground">
-      <ExternalLink href={pr.url} className="font-mono text-xs text-info">
-        {pr.repo}#{pr.number} ↗
-      </ExternalLink>
-      <h3 className="text-lg font-semibold">{pr.headline}</h3>
-      {pr.line ? <p className="text-muted-foreground">{pr.line}</p> : null}
-      {pr.headline !== pr.title ? (
-        <p className="text-xs text-muted-foreground">PR: {pr.title}</p>
-      ) : null}
-
-      <div className="flex flex-col gap-1 rounded-md bg-muted/40 p-2 text-sm">
-        <span className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-          Por qué espera por ti
-        </span>
-        {pr.reasons.map((reasonText) => (
-          <span key={reasonText} className="text-warning">
-            {reasonText}
-          </span>
-        ))}
-        {pr.red.slice(0, 3).map((check) =>
-          check.url ? (
-            <ExternalLink key={check.name} href={check.url} className="text-destructive">
-              Ver el log de {check.name} ↗
-            </ExternalLink>
-          ) : null,
-        )}
-        <span className="text-xs text-muted-foreground">
-          <CiBadge pr={pr} /> · abierto {ageLabel(pr.createdAt, now)} ·{" "}
-          {pr.factory ? "repo de la fábrica" : "fuera de la fábrica"}
-          {pr.labels.length > 0 ? ` · ${pr.labels.join(", ")}` : ""}
-        </span>
-      </div>
-
-      {closing ? (
-        <div className="flex flex-col gap-2">
-          <label className="text-sm font-medium" htmlFor="pr-inbox-close-reason">
-            ¿Por qué lo cierras?
-          </label>
-          <textarea
-            id="pr-inbox-close-reason"
-            className="min-h-16 rounded-md border bg-background p-2 text-sm"
-            value={reason}
-            onChange={(event) => setReason(event.target.value)}
-            placeholder="Ej.: ya no hace falta, lo cubre el PR #123"
-            autoFocus
-          />
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={busy || reason.trim() === ""}
-              onClick={() => {
-                onAction("cerrar", reason);
-                setClosing(false);
-              }}
-            >
-              Cerrar el PR
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => setClosing(false)}>
-              Cancelar
-            </Button>
-          </div>
-        </div>
-      ) : (
-        <div className="flex flex-col gap-1.5">
-          <div className="flex flex-wrap gap-2">
-            {actions.map((action) => (
-              <Button
-                key={action}
-                size="sm"
-                variant={action === primary ? "default" : "outline"}
-                disabled={busy}
-                onMouseEnter={() => setHovered(action)}
-                onMouseLeave={() => setHovered(null)}
-                onFocus={() => setHovered(action)}
-                onBlur={() => setHovered(null)}
-                onClick={() => (action === "cerrar" ? setClosing(true) : onAction(action))}
-              >
-                {ACTION_LABEL[action]}
-              </Button>
-            ))}
-          </div>
-          <p className="text-xs text-muted-foreground">{ACTION_HINT[hovered ?? primary]}</p>
-        </div>
+    <button
+      type="button"
+      onClick={onSelect}
+      className={cn(
+        "flex w-full flex-col gap-0.5 border-b px-3 py-2 text-left last:border-b-0 hover:bg-accent",
+        selected && "bg-accent text-accent-foreground",
       )}
-
-      {status ? <StatusLine status={status} /> : null}
-    </article>
+    >
+      <span className="flex items-center gap-1.5 font-mono text-2xs text-muted-foreground">
+        <RepoAvatar repo={pr.repo} projectOf={projectOf} />
+        <span className="truncate">
+          {repoName(pr.repo)}#{pr.number} · {ageLabel(pr.createdAt, now)}
+        </span>
+        {status?.phase === "running" ? <LoaderIcon className="size-3 animate-spin" /> : null}
+        {status?.phase === "done" ? <CheckIcon className="size-3 text-success" /> : null}
+        {pr.group === "rojo" || pr.group === "limite" ? (
+          <span className="ml-auto">
+            <HandlerBadge pr={pr} compact />
+          </span>
+        ) : null}
+      </span>
+      <span className="truncate text-sm font-medium">{pr.headline}</span>
+    </button>
   );
 }
+
+const ALL_REPOS = "__all__";
 
 function InboxView({
   items,
   now,
   onChanged,
+  threadKeys,
+  threadOutside,
+  onClearThread,
 }: {
   items: readonly InboxPr[];
   now: number;
   onChanged: () => void;
+  /** Set when opened from a thread: only these PRs show. */
+  threadKeys: ReadonlySet<string> | null;
+  /** The thread's PRs that do not wait on the owner (merged, closed or moving). */
+  threadOutside: readonly { url: string; label: string; state: string }[];
+  onClearThread: () => void;
 }) {
-  const { run, statusOf } = useActions(onChanged);
+  const { run, runMany, statusOf, doneToday } = useActions(onChanged);
+  const projectOf = useRepoProjects();
   const [group, setGroup] = useState<InboxGroup | null>(null);
+  const [repo, setRepo] = useState<string>(ALL_REPOS);
   const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
+  const [showDone, setShowDone] = useState(false);
+  const [bulkRunning, setBulkRunning] = useState(false);
+
+  // Acted on this session: hidden until GitHub shows the new state (the next refresh).
+  const doneUrls = new Set(doneToday.filter((entry) => entry.at > now).map((entry) => entry.url));
+  const scoped = items.filter(
+    (item) =>
+      !doneUrls.has(item.url) &&
+      (threadKeys === null || threadKeys.has(prKey(item.repo, item.number))) &&
+      (repo === ALL_REPOS || item.repo === repo),
+  );
+  const repos = [...new Set(items.map((item) => item.repo))].toSorted((a, b) =>
+    repoName(a).localeCompare(repoName(b)),
+  );
   const activeGroup =
-    group ??
-    GROUP_ORDER.find((candidate) => items.some((item) => item.group === candidate)) ??
-    "aprobar";
-  const groupItems = items.filter((item) => item.group === activeGroup);
-  const selected = groupItems.find((item) => item.url === selectedUrl) ?? groupItems[0] ?? null;
+    threadKeys !== null
+      ? null
+      : (group ??
+        GROUP_ORDER.find((candidate) => scoped.some((item) => item.group === candidate)) ??
+        "aprobar");
+  const visible =
+    activeGroup === null ? scoped : scoped.filter((item) => item.group === activeGroup);
+  const selected = visible.find((item) => item.url === selectedUrl) ?? visible[0] ?? null;
+
+  // CI en rojo and Límite: one section per failing check, owner-less PRs counted.
+  const byFailure = new Map<string, InboxPr[]>();
+  for (const item of visible) {
+    const failure = item.failure ?? "sin check";
+    byFailure.set(failure, [...(byFailure.get(failure) ?? []), item]);
+  }
+  const sections: ReadonlyArray<readonly [string | null, readonly InboxPr[]]> =
+    activeGroup === "rojo" || activeGroup === "limite"
+      ? [...byFailure.entries()].toSorted((a, b) => b[1].length - a[1].length)
+      : [[null, visible]];
+
+  const actOn = async (pr: InboxPr, action: InboxAction, reason?: string) => {
+    const index = visible.findIndex((item) => item.url === pr.url);
+    const ok = await run(pr, action, reason);
+    // Jump to the next PR in the list, so a queue clears click by click.
+    if (ok) setSelectedUrl(visible[index + 1]?.url ?? visible[index - 1]?.url ?? null);
+  };
+
+  const bulk = async (prs: readonly InboxPr[], action: InboxAction) => {
+    setBulkRunning(true);
+    try {
+      await runMany(prs, action);
+    } finally {
+      setBulkRunning(false);
+    }
+  };
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap gap-1.5">
-        {GROUP_ORDER.map((candidate) => {
-          const count = items.filter((item) => item.group === candidate).length;
-          return (
-            <Button
-              key={candidate}
-              size="xs"
-              variant={candidate === activeGroup ? "default" : "outline"}
-              onClick={() => {
-                setGroup(candidate);
+      {threadKeys !== null ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-info/40 bg-info/10 px-3 py-2 text-sm">
+          <span>
+            PRs de este hilo: {scoped.length} esperan por ti
+            {threadOutside.length > 0 ? `, ${threadOutside.length} no` : ""}.
+          </span>
+          <Button size="xs" variant="outline" onClick={onClearThread}>
+            Ver todo
+          </Button>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {GROUP_ORDER.map((candidate) => {
+            const count = scoped.filter((item) => item.group === candidate).length;
+            return (
+              <Button
+                key={candidate}
+                size="xs"
+                variant={candidate === activeGroup ? "default" : "outline"}
+                onClick={() => {
+                  setGroup(candidate);
+                  setSelectedUrl(null);
+                }}
+              >
+                {GROUP_LABEL[candidate]} {count}
+              </Button>
+            );
+          })}
+          <div className="ml-auto min-w-48">
+            <Select
+              value={repo}
+              items={{
+                [ALL_REPOS]: "Todos los repos",
+                ...Object.fromEntries(repos.map((name) => [name, repoName(name)])),
+              }}
+              onValueChange={(value) => {
+                setRepo(typeof value === "string" ? value : ALL_REPOS);
                 setSelectedUrl(null);
               }}
             >
-              {GROUP_LABEL[candidate]} {count}
-            </Button>
-          );
-        })}
-      </div>
-      <div className="grid min-h-[28rem] grid-cols-1 gap-3 @3xl/pr-inbox:grid-cols-[minmax(0,22rem)_1fr]">
-        <div className="flex max-h-[75vh] flex-col overflow-y-auto rounded-lg border">
-          {groupItems.map((pr) => {
-            const status = statusOf(pr);
-            return (
-              <button
-                key={pr.url}
-                type="button"
-                onClick={() => setSelectedUrl(pr.url)}
-                className={cn(
-                  "flex flex-col gap-0.5 border-b px-3 py-2 text-left last:border-b-0 hover:bg-accent",
-                  selected?.url === pr.url && "bg-accent text-accent-foreground",
-                )}
-              >
-                <span className="flex items-center gap-1.5 font-mono text-2xs text-muted-foreground">
-                  {pr.repo}#{pr.number} · {ageLabel(pr.createdAt, now)}
-                  {status?.phase === "running" ? (
-                    <LoaderIcon className="size-3 animate-spin" />
+              <SelectTrigger size="xs" aria-label="Repo">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value={ALL_REPOS}>Todos los repos ({items.length})</SelectItem>
+                {repos.map((name) => (
+                  <SelectItem key={name} value={name}>
+                    <span className="flex items-center gap-1.5">
+                      <RepoAvatar repo={name} projectOf={projectOf} />
+                      {repoName(name)} ({items.filter((item) => item.repo === name).length})
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
+        </div>
+      )}
+
+      <div className="grid min-h-[28rem] grid-cols-1 gap-3 @3xl/pr-inbox:grid-cols-[minmax(0,24rem)_1fr]">
+        <div className="flex flex-col gap-2">
+          <div className="flex max-h-[70vh] flex-col overflow-y-auto rounded-lg border">
+            {sections.map(([failure, sectionItems]) => {
+              const ownerless = sectionItems.filter(
+                (item) => item.handler === "nadie" && item.factory,
+              );
+              const bulkAction: InboxAction = activeGroup === "limite" ? "reintentar" : "devolver";
+              return (
+                <div key={failure ?? "all"}>
+                  {failure !== null ? (
+                    <div className="sticky top-0 z-10 flex flex-col gap-1 border-b bg-muted/80 px-3 py-2 backdrop-blur">
+                      <div className="flex items-center gap-2 text-xs font-semibold">
+                        <span className="truncate">{failure}</span>
+                        <span className="text-muted-foreground">{sectionItems.length}</span>
+                        {ownerless.length > 0 ? (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="ml-auto"
+                            disabled={bulkRunning}
+                            title={ACTION_HINT[bulkAction]}
+                            onClick={() => void bulk(ownerless, bulkAction)}
+                          >
+                            {bulkRunning ? <LoaderIcon className="size-3 animate-spin" /> : null}
+                            {ACTION_LABEL[bulkAction]} {ownerless.length} sin dueño
+                          </Button>
+                        ) : null}
+                      </div>
+                      <span className="text-2xs font-normal text-muted-foreground">
+                        {failureHint(failure)}
+                      </span>
+                    </div>
                   ) : null}
-                  {status?.phase === "done" ? <CheckIcon className="size-3 text-success" /> : null}
-                </span>
-                <span className="truncate text-sm font-medium">{pr.headline}</span>
+                  {sectionItems.map((pr) => (
+                    <PrRow
+                      key={pr.url}
+                      pr={pr}
+                      now={now}
+                      selected={selected?.url === pr.url}
+                      status={statusOf(pr)}
+                      projectOf={projectOf}
+                      onSelect={() => setSelectedUrl(pr.url)}
+                    />
+                  ))}
+                </div>
+              );
+            })}
+            {visible.length === 0 ? (
+              <div className="p-3 text-sm text-muted-foreground">Nada en este grupo.</div>
+            ) : null}
+            {threadOutside.map((outside) => (
+              <ExternalLink
+                key={outside.url}
+                href={outside.url}
+                className="flex flex-col gap-0.5 border-t px-3 py-2 text-sm text-muted-foreground"
+              >
+                <span className="font-mono text-2xs">{outside.state}</span>
+                <span className="truncate">{outside.label} ↗</span>
+              </ExternalLink>
+            ))}
+          </div>
+
+          {doneToday.length > 0 ? (
+            <div className="rounded-lg border">
+              <button
+                type="button"
+                className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-semibold"
+                onClick={() => setShowDone((value) => !value)}
+              >
+                <span>Hecho hoy {doneToday.length}</span>
+                <span className="text-muted-foreground">{showDone ? "Ocultar" : "Ver"}</span>
               </button>
-            );
-          })}
-          {groupItems.length === 0 ? (
-            <div className="p-3 text-sm text-muted-foreground">Nada en este grupo.</div>
+              {showDone ? (
+                <div className="flex flex-col border-t">
+                  {doneToday.toReversed().map((entry) => (
+                    <ExternalLink
+                      key={entry.url}
+                      href={entry.url}
+                      className="flex items-center gap-1.5 border-b px-3 py-1.5 text-xs last:border-b-0"
+                    >
+                      <CheckIcon className="size-3 text-success" />
+                      <RepoAvatar repo={entry.repo} projectOf={projectOf} />
+                      <span className="shrink-0 font-mono text-2xs text-muted-foreground">
+                        {repoName(entry.repo)}#{entry.number}
+                      </span>
+                      <span className="truncate">{entry.headline}</span>
+                      <span className="ml-auto shrink-0 text-muted-foreground">
+                        {ACTION_LABEL[entry.action]}
+                      </span>
+                    </ExternalLink>
+                  ))}
+                </div>
+              ) : null}
+            </div>
           ) : null}
         </div>
+
         {selected ? (
           <PrDetail
             key={selected.url}
             pr={selected}
             now={now}
             status={statusOf(selected)}
-            onAction={(action, reason) => void run(selected, action, reason)}
+            avatar={<RepoAvatar repo={selected.repo} projectOf={projectOf} className="size-5" />}
+            onAction={(action, reason) => void actOn(selected, action, reason)}
           />
         ) : (
           <div className="rounded-lg border p-4 text-sm text-muted-foreground">
@@ -505,10 +659,43 @@ function InboxView({
   );
 }
 
+/** The thread's linked PRs, when the inbox was opened from a thread's "PRs de este hilo" button. */
+function useThreadFilter(items: readonly InboxPr[]) {
+  const search = useSearch({ from: "/_chat/bandeja" });
+  const navigate = useNavigate();
+  const ref =
+    search.thread && search.env
+      ? scopeThreadRef(search.env as EnvironmentId, search.thread as ThreadId)
+      : null;
+  const thread = useQuietThreadShell(ref);
+  if (ref === null)
+    return { threadKeys: null, threadOutside: [], clear: () => undefined, title: null };
+  const links = visibleThreadPullRequests(thread?.pullRequests ?? []);
+  const waiting = new Set(items.map((item) => prKey(item.repo, item.number)));
+  return {
+    threadKeys: new Set(links.map((link) => prKey(link.repository, link.number))),
+    threadOutside: links
+      .filter((link) => !waiting.has(prKey(link.repository, link.number)))
+      .map((link) => ({
+        url: link.url,
+        label: `${repoName(link.repository)}#${link.number} ${link.snapshot?.title ?? ""}`.trim(),
+        state:
+          link.snapshot?.state === "merged"
+            ? "Fusionado"
+            : link.snapshot?.state === "closed"
+              ? "Cerrado"
+              : "Abierto · no espera por ti",
+      })),
+    clear: () => void navigate({ to: "/bandeja", search: { thread: undefined, env: undefined } }),
+    title: thread?.title ?? null,
+  };
+}
+
 export function PrInboxPage() {
   const { state, refreshing, error, refresh, clock } = useInboxData();
   const now = state?.loadedAt ?? clock;
   const items = state?.items ?? [];
+  const threadFilter = useThreadFilter(items);
 
   return (
     <SidebarInset
@@ -519,7 +706,9 @@ export function PrInboxPage() {
         <WorkspacePageHeader electron={isElectron} className="relative bg-background">
           <WorkspaceBreadcrumb ariaLabel="Bandeja PR">
             <WorkspaceBreadcrumbItem current>
-              <h1 className="truncate">Bandeja PR · espera por ti</h1>
+              <h1 className="truncate">
+                Bandeja PR · {threadFilter.title ? `hilo «${threadFilter.title}»` : "espera por ti"}
+              </h1>
             </WorkspaceBreadcrumbItem>
           </WorkspaceBreadcrumb>
           <div className="min-w-0 flex-1" />
@@ -551,14 +740,21 @@ export function PrInboxPage() {
             {!state ? (
               <div className="flex flex-col gap-2" aria-busy="true">
                 <div className="text-sm text-muted-foreground">
-                  Primera lectura: unos 12 segundos. Las siguientes aperturas son instantáneas.
+                  Primera lectura: unos 15 segundos. Las siguientes aperturas son instantáneas.
                 </div>
                 {[0, 1, 2].map((row) => (
                   <div key={row} className="h-24 animate-pulse rounded-lg border bg-muted/40" />
                 ))}
               </div>
             ) : (
-              <InboxView items={items} now={now} onChanged={() => void refresh()} />
+              <InboxView
+                items={items}
+                now={now}
+                onChanged={() => void refresh()}
+                threadKeys={threadFilter.threadKeys}
+                threadOutside={threadFilter.threadOutside}
+                onClearThread={threadFilter.clear}
+              />
             )}
 
             <p className="flex items-center gap-1 text-xs text-muted-foreground">

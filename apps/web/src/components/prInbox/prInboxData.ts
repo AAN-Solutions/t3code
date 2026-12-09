@@ -41,6 +41,24 @@ export interface RawPr {
   readonly ci: "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED" | null;
   readonly red: readonly { readonly name: string; readonly url: string | null }[];
   readonly novedad: string | null;
+  /** Screenshots the PR body embeds from its repo (`/blob/<sha>/<path>`), at most 8. */
+  readonly images?: readonly string[];
+}
+
+/** Who works on a PR now, from the factory's labels (aan-factory gate.mjs: CLAIM, TRIGGERS). */
+export type Handler = "trabajando" | "en-cola-fabrica" | "nadie";
+
+export const HANDLER_LABEL: Record<Handler, string> = {
+  trabajando: "La fábrica lo trabaja ahora",
+  "en-cola-fabrica": "En cola de la fábrica",
+  nadie: "Nadie lo trabaja",
+};
+
+export function handlerOf(labels: readonly string[]): Handler {
+  if (labels.includes("agent:in-progress")) return "trabajando";
+  if (labels.includes("agent:implement") || labels.includes("agent:review"))
+    return "en-cola-fabrica";
+  return "nadie";
 }
 
 export interface FactoryConfig {
@@ -56,6 +74,9 @@ export interface InboxPr extends RawPr {
   readonly line: string | null;
   readonly reasons: readonly string[];
   readonly riskCategories: readonly string[];
+  readonly handler: Handler;
+  /** CI en rojo and Límite sub-group: the first failing check, or "sin check". */
+  readonly failure: string | null;
 }
 
 /**
@@ -101,7 +122,8 @@ const REPO_PRS_JQ = `.data.repository as $repo
   red: [(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // [])[]
     | select((.conclusion // .state) as $s | ["FAILURE","ERROR","TIMED_OUT","STARTUP_FAILURE"] | index($s))
     | {name: (.name // .context), url: (.detailsUrl // .targetUrl)}],
-  novedad: (((.body // "") | [capture("(?s)##\\\\s*Novedad[^\\\\n]*\\\\n(?<n>.*?)(\\\\n##\\\\s|$)")] | first | .n) // null)
+  novedad: (((.body // "") | [capture("(?s)##\\\\s*Novedad[^\\\\n]*\\\\n(?<n>.*?)(\\\\n##\\\\s|$)")] | first | .n) // null),
+  images: ([(.body // "") | match("https://github\\\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/blob/[0-9a-f]{7,40}/[A-Za-z0-9._/%-]+\\\\.(png|jpe?g|gif|webp)"; "gi") | .string] | unique | .[0:8])
 })`;
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
@@ -276,6 +298,8 @@ export function classify(
   files: readonly string[] | null,
 ): InboxPr | null {
   if (pr.isDraft) return null;
+  // The merge station holds it (en-cola) or deploys it (desplegando): it no longer waits on the owner.
+  if (pr.labels.includes("en-cola") || pr.labels.includes("desplegando")) return null;
   const factory = factoryConfig !== null;
   const { headline, line } = explanation(pr);
   const riskCategories = files ? riskCategoriesFor(factoryConfig, files) : [];
@@ -310,7 +334,78 @@ export function classify(
   }
 
   if (group === null) return null;
-  return { ...pr, group, factory, headline, line, reasons, riskCategories };
+  const failure =
+    group === "rojo" || group === "limite"
+      ? (pr.red[0]?.name ?? (pr.ci === "FAILURE" ? "sin check" : null))
+      : null;
+  return {
+    ...pr,
+    group,
+    factory,
+    headline,
+    line,
+    reasons,
+    riskCategories,
+    handler: handlerOf(pr.labels),
+    failure,
+  };
+}
+
+/** The cache file of one screenshot: FNV-1a of its URL, so the same image is fetched once. */
+export function imageCacheName(url: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < url.length; index += 1) {
+    hash ^= url.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `img-${hash.toString(16).padStart(8, "0")}.b64`;
+}
+
+export function imageMime(url: string): string {
+  const ext = /\.(png|jpe?g|gif|webp)$/i.exec(url)?.[1]?.toLowerCase() ?? "png";
+  return ext === "jpg" || ext === "jpeg" ? "image/jpeg" : `image/${ext}`;
+}
+
+const BLOB_URL = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([0-9a-f]{7,40})\/(.+)$/i;
+
+/**
+ * Screenshots live in private repos, which the app's browser cannot open. gh fetches each one
+ * as base64 (contents API) into its own cache file; files already cached are skipped.
+ */
+export function imagesScript(urls: readonly string[]): string {
+  const lines = [
+    "$dir = Join-Path $HOME '.t3\\pr-inbox'",
+    "$utf8 = New-Object Text.UTF8Encoding $false",
+  ];
+  for (const url of urls) {
+    const match = BLOB_URL.exec(url);
+    if (!match) continue;
+    const [, owner, repo, sha, path] = match;
+    const file = imageCacheName(url);
+    lines.push(
+      `$f = Join-Path $dir '${file}'`,
+      `if (-not (Test-Path $f)) { $c = gh api ${psQuote(`repos/${owner}/${repo}/contents/${path}?ref=${sha}`)} --jq .content; if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($f, (($c -join '') -replace '\\s', ''), $utf8) } }`,
+    );
+  }
+  lines.push('\'{"kind":"images"}\'');
+  return lines.join("\n");
+}
+
+/** What a failing check usually means, and the owner's way out. Keyed by common check names. */
+export function failureHint(check: string): string {
+  const name = check.toLowerCase();
+  if (/conflict|rebase/.test(name))
+    return "La rama choca con main: la fábrica la rebasa con Devolver.";
+  if (/lint|fmt|format|pint|prettier|oxlint/.test(name))
+    return "Formato o lint: un arreglo mecánico; Devolver a la fábrica lo resuelve.";
+  if (/type|tsc|phpstan|larastan/.test(name))
+    return "Tipos: el código no compila; Devolver a la fábrica.";
+  if (/gate|deploy-gate|migration/.test(name))
+    return "La compuerta lo frenó: revisa el log; si es una regla vieja, Cerrar o Reintentar.";
+  if (/test|pest|phpunit|vitest|e2e|playwright/.test(name))
+    return "Un test falla: mira el log; la fábrica lo repara con Devolver.";
+  if (/build|vite/.test(name)) return "El build falla: Devolver a la fábrica.";
+  return "Mira el log del check; Devolver si la fábrica debe arreglarlo.";
 }
 
 export function ageLabel(iso: string, now: number): string {
